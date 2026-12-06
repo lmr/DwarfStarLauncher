@@ -187,30 +187,44 @@ final class StatusMonitor {
         }
 
         let speed = value(for: Self.generationPattern, in: line)
-        let elapsed = value(for: Self.elapsedSecondsPattern, in: line)
-        let duration: Double?
+        let elapsed = finiteNonNegative(value(for: Self.elapsedSecondsPattern, in: line))
+        let calculatedDuration: Double?
         if let elapsed, let previousElapsed = lastGenerationElapsedSeconds, elapsed > previousElapsed {
-            duration = elapsed - previousElapsed
+            calculatedDuration = positiveFinite(elapsed - previousElapsed)
         } else if lastGenerationElapsedSeconds != nil {
             // Some server log formats report a per-line duration rather than a
             // cumulative one. Fall back to the measured throughput in that case.
-            duration = speed.map { Double(delta) / $0 }
+            calculatedDuration = duration(for: delta, speed: speed)
         } else {
-            duration = elapsed ?? speed.map { Double(delta) / $0 }
+            calculatedDuration = positiveFinite(elapsed) ?? duration(for: delta, speed: speed)
         }
 
-        lifetimeMetrics.addGeneration(tokens: delta, duration: duration)
+        lifetimeMetrics.addGeneration(tokens: delta, duration: calculatedDuration)
         lastGenerationTokenCount = tokenCount
         lastGenerationElapsedSeconds = elapsed
         persistLifetimeMetrics()
     }
 
     private func elapsedDuration(for tokens: Int64, speed: Double?, in line: String) -> Double? {
-        if let elapsed = value(for: Self.elapsedSecondsPattern, in: line), elapsed > 0 {
+        if let elapsed = positiveFinite(value(for: Self.elapsedSecondsPattern, in: line)) {
             return elapsed
         }
-        guard let speed, speed > 0, tokens > 0 else { return nil }
-        return Double(tokens) / speed
+        return duration(for: tokens, speed: speed)
+    }
+
+    private func duration(for tokens: Int64, speed: Double?) -> Double? {
+        guard tokens > 0, let speed = positiveFinite(speed) else { return nil }
+        return positiveFinite(Double(tokens) / speed)
+    }
+
+    private func finiteNonNegative(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    private func positiveFinite(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return value
     }
 
     private func value(for pattern: NSRegularExpression, in line: String) -> Double? {
@@ -246,11 +260,6 @@ final class StatusMonitor {
         lifetimeMetricsPersistenceQueue.sync {
             try? store.save(metrics)
         }
-    }
-
-    func resetLifetimeMetrics() {
-        lifetimeMetrics = LifetimeMetrics()
-        flushLifetimeMetrics()
     }
 
     private func differs(_ lhs: MetricsSnapshot, _ rhs: MetricsSnapshot) -> Bool {
@@ -324,14 +333,20 @@ final class StatusMonitor {
     private static func readMemoryMetrics() -> MemoryMetrics? {
         var info = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let hostPort = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, hostPort) }
         let result = withUnsafeMutablePointer(to: &info) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size) { p in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, p, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, p, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
-        let pageSize = vm_page_size
-        let used = Double(info.active_count + info.wire_count) * Double(pageSize) / 1_048_576
+        var pageSize: vm_size_t = 0
+        guard host_page_size(hostPort, &pageSize) == KERN_SUCCESS else { return nil }
+        let usedPages = UInt64(info.active_count)
+            + UInt64(info.wire_count)
+            + UInt64(info.compressor_page_count)
+        let used = Double(usedPages) * Double(pageSize) / 1_048_576
         let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576
         return MemoryMetrics(usedMB: used, totalMB: total)
     }
@@ -368,7 +383,7 @@ final class StatusMonitor {
         // still-scheduled timer. Guaranteed by the method itself, not by a
         // `spawn()` guard in another class.
         timer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             // The expensive host-statistics and IOKit walks happen off-main;
             // only the resulting values are published back to this object.
@@ -386,7 +401,7 @@ final class StatusMonitor {
             appendSnapshot()
         }
         self.timer = timer
-        RunLoop.main.add(timer, forMode: .default)
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func stopTimer() {

@@ -208,68 +208,93 @@ struct DashboardView: View {
         }
     }
 
+    // MARK: - State Content
+
+    @ViewBuilder
+    private var serverStateContent: some View {
+        switch serverManager.status {
+        case .stopped:
+            EmptyStateView(
+                symbol: "play.circle",
+                title: "Server Stopped",
+                message: "Start the server to see live metrics."
+            ) {
+                serverManager.spawn(config: serverManager.config)
+            }
+            .padding(.top, DesignTokens.Spacing.s6)
+
+        case .starting:
+            VStack(spacing: DesignTokens.Spacing.s4) {
+                ProgressView()
+                Text("Starting server…")
+                    .font(.subheadline)
+                    .foregroundStyle(DesignTokens.typeSecondary)
+            }
+            .padding(.top, DesignTokens.Spacing.s6)
+
+        case .error(let exitCode):
+            EmptyStateView(
+                symbol: "exclamationmark.triangle",
+                title: "Server Exited (code \(exitCode))",
+                message: "Check the Log tab for details.",
+                action: { serverManager.spawn(config: serverManager.config) },
+                actionLabel: "Start Again"
+            )
+            .padding(.top, DesignTokens.Spacing.s6)
+
+        case .running:
+            runningContent
+        }
+    }
+
+    private var runningContent: some View {
+        let data = chartData
+        return VStack(spacing: DesignTokens.Spacing.s5) {
+            // StatTile row — horizontal layout, equal-width tiles
+            Card {
+                HStack(spacing: DesignTokens.Spacing.s4) {
+                    prefillTile
+                    generationTile
+                    contextTile
+                    memoryTile
+                    gpuTile
+                }
+            }
+            .padding(.top, DesignTokens.Spacing.s2)
+            .padding(.horizontal, DesignTokens.Spacing.s4)
+
+            // Metric charts — always visible (permanent)
+            VStack(spacing: DesignTokens.Spacing.s4) {
+                metricChart(title: "Prefill Speed", data: data.prefill)
+                metricChart(title: "Generation Speed", data: data.generation)
+                metricChart(title: "Context Usage", data: data.context)
+                metricChart(title: "System Memory", data: data.memory)
+                metricChart(title: "GPU Load", data: data.gpu)
+            }
+            .padding(.horizontal, DesignTokens.Spacing.s4)
+
+            // Warm-up indicator
+            if !warmUpComplete {
+                HStack {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(DesignTokens.warning)
+                    Text("Warming up — awaiting first prefill or decode…")
+                        .font(.caption)
+                        .foregroundStyle(DesignTokens.typeSecondary)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.s4)
+            }
+        }
+    }
+
     // MARK: - Body
 
     var body: some View {
-        let data = chartData
         ScrollView {
             VStack(spacing: DesignTokens.Spacing.s5) {
                 lifetimeMetricsCard
-
-                if isStopped {
-                    EmptyStateView(
-                        symbol: "play.circle",
-                        title: "Server Stopped",
-                        message: "Start the server to see live metrics."
-                    ) {
-                        serverManager.spawn(config: serverManager.config)
-                    }
-                    .padding(.top, DesignTokens.Spacing.s6)
-                } else if isStarting {
-                    VStack(spacing: DesignTokens.Spacing.s4) {
-                        ProgressView()
-                        Text("Starting server…")
-                            .font(.subheadline)
-                            .foregroundStyle(DesignTokens.typeSecondary)
-                    }
-                    .padding(.top, DesignTokens.Spacing.s6)
-                } else {
-                    // StatTile row — horizontal layout, equal-width tiles
-                    Card {
-                        HStack(spacing: DesignTokens.Spacing.s4) {
-                            prefillTile
-                            generationTile
-                            contextTile
-                            memoryTile
-                            gpuTile
-                        }
-                    }
-                    .padding(.top, DesignTokens.Spacing.s2)
-                    .padding(.horizontal, DesignTokens.Spacing.s4)
-
-                    // Metric charts — always visible (permanent)
-                    VStack(spacing: DesignTokens.Spacing.s4) {
-                        metricChart(title: "Prefill Speed", data: data.prefill)
-                        metricChart(title: "Generation Speed", data: data.generation)
-                        metricChart(title: "Context Usage", data: data.context)
-                        metricChart(title: "System Memory", data: data.memory)
-                        metricChart(title: "GPU Load", data: data.gpu)
-                    }
-                    .padding(.horizontal, DesignTokens.Spacing.s4)
-
-                    // Warm-up indicator
-                    if isRunning && !warmUpComplete {
-                        HStack {
-                            Image(systemName: "clock.arrow.circlepath")
-                                .font(.caption)
-                                .foregroundStyle(DesignTokens.warning)
-                            Text("Warming up — awaiting first prefill or decode…")
-                                .font(.caption)
-                                .foregroundStyle(DesignTokens.typeSecondary)
-                        }
-                        .padding(.horizontal, DesignTokens.Spacing.s4)
-                    }
-                }
+                serverStateContent
             }
         }
         .background(Color.clear)

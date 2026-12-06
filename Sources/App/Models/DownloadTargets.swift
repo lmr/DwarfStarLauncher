@@ -109,8 +109,6 @@ enum DownloadTarget: String, CaseIterable, Identifiable, Equatable {
         }
     }
 
-    var createsSymlink: Bool { false }
-
     var expectedTotalSize: Int64 {
         files.reduce(0) { $0 + $1.size }
     }
@@ -162,7 +160,6 @@ enum DownloadTarget: String, CaseIterable, Identifiable, Equatable {
         return "\(displayName) (\(sizeStr))"
     }
 
-    var revision: String? { nil }
 }
 
 // MARK: - DownloadCategory

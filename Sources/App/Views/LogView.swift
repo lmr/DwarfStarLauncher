@@ -31,7 +31,7 @@ struct LogView: View {
                     .padding(.vertical, DesignTokens.Spacing.s1)
                 }
                 .defaultScrollAnchor(.bottom)
-                .onChange(of: serverManager.logLines.count) { _, _ in
+                .onChange(of: serverManager.logLines.last?.id) { _, _ in
                     if autoScroll, let last = serverManager.logLines.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -51,7 +51,7 @@ struct LogView: View {
                         }
 
                         Toggle(isOn: $autoScroll) {
-                            Label("Auto-scroll", systemImage: "arrow.down.to.line.combined.with.magnifyingglass")
+                            Label("Auto-scroll", systemImage: "arrow.down.to.line")
                         }
 
                         Button {
@@ -79,9 +79,6 @@ struct LogView: View {
 
             Divider()
                 .background(DesignTokens.separator)
-
-            .padding(.horizontal, DesignTokens.Spacing.s4)
-            .padding(.top, DesignTokens.Spacing.s1)
         }
         .background(DesignTokens.panelGradient)
         .navigationTitle("Log")

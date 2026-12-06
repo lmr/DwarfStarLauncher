@@ -3,6 +3,11 @@ import Foundation
 @testable import App
 
 final class ConfigStoreTests: XCTestCase {
+
+    override func tearDown() {
+        appCleanupTempDirectories()
+        super.tearDown()
+    }
     func testTokenOnlyFileDecodesFullServerConfigWithDefaults() throws {
         let directory = appMakeTempDirectory()
         let store = ConfigStore(fileURL: directory.appendingPathComponent("nested/config.json"))

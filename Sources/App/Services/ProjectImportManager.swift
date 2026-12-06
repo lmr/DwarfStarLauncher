@@ -89,6 +89,7 @@ final class ProjectImportManager {
     // MARK: - Import
 
     func importFrom(url: URL) {
+        guard !isImporting else { return }
         guard validateProject(at: url) else { return }
 
         isImporting = true
@@ -240,15 +241,6 @@ final class ProjectImportManager {
 
         let url = URL(fileURLWithPath: path)
         importFrom(url: url)
-    }
-
-    // MARK: - Change Path
-
-    func changePath() {
-        // This is handled in the UI layer — this method clears so the UI
-        // knows to present the picker again on next Import tap.
-        importPath = nil
-        persistImportPath()
     }
 
     // MARK: - Persistence

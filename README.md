@@ -9,7 +9,7 @@ I took interest in the ds4 project and started to use it on my personal hardware
 - **Model management** — Discover `.gguf` files in `~/.ds4-launcher/models/`, download models directly from HuggingFace Hub, and configure multi-token prediction (MTP) models.
 - **Server lifecycle** — Start, stop, and restart the ds4-server process with graceful shutdown.
 - **Live telemetry** — Real-time charts for prefill/generation throughput (tokens/sec), context utilization, memory usage, and GPU load.
-- **Color-coded logs** — Auto-scrolling log viewer with ANSI support.
+- **Color-coded logs** — Auto-scrolling log viewer with level-based coloring and copy/clear controls.
 - **Menu bar access** — Control the server from the macOS menu bar with a tray icon.
 - **Persistent config** — All settings saved to JSON and restored on launch.
 
@@ -48,7 +48,7 @@ Sources/App/
 ├── DwarfStarLauncherApp.swift   @main entry point
 ├── Models/                      GGUFModel, ServerConfig, ServerStatus, LogLine, DownloadState
 ├── Services/                    ServerManager, StatusMonitor, ModelManager, ModelDownloader
-├── Views/                       ContentView, ConfigurationPanel, LogView, MetricsView, TrayMenu, etc.
+├── Views/                       ContentView, ConfigOverlayView, DashboardView, LogView, DownloadsView, TrayMenu, etc.
 └── Utilities/                   PathResolver
 Resources/                       App icon, Info.plist
 ```

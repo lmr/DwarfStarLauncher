@@ -46,9 +46,23 @@ cp "$EXE" "$BUNDLE/Contents/MacOS/App"
 cp Resources/Info.plist "$BUNDLE/Contents/Info.plist"
 cp Resources/AppIcon/AppIcon.icns "$BUNDLE/Contents/Resources/AppIcon.icns"
 
+VERSION="${GITHUB_REF_NAME:-$(git describe --tags --exact-match 2>/dev/null || git describe --tags --abbrev=0 2>/dev/null || echo "0.0.0")}"
+VERSION="${VERSION#v}"
+SHORT_VERSION="${VERSION%%-*}"
+BUILD_VERSION="$(printf '%s' "$SHORT_VERSION" | sed 's/[^0-9.]//g')"
+if [ -z "$SHORT_VERSION" ]; then SHORT_VERSION="0.0.0"; fi
+if [ -z "$BUILD_VERSION" ]; then BUILD_VERSION="0"; fi
+
+if [ ! -x /usr/libexec/PlistBuddy ]; then
+  echo "Error: /usr/libexec/PlistBuddy is required to stamp the app version"
+  exit 1
+fi
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_VERSION" "$BUNDLE/Contents/Info.plist"
+
 chmod +x "$BUNDLE/Contents/MacOS/App"
 
-codesign --force --sign - --options runtime "$BUNDLE" || echo "codesign skipped"
+codesign --force --sign - --options runtime "$BUNDLE"
 
 echo "==> Done: $BUNDLE"
 echo "    Contents/MacOS/App"

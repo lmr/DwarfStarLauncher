@@ -5,15 +5,25 @@ import Foundation
 // MARK: - Shared helpers for filesystem-based App tests
 
 var appTempCounter = 0
+var appTempDirectories: [URL] = []
 
 func appMakeTempDirectory() -> URL {
     appTempCounter += 1
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("DwarfStarAppTests-\(ProcessInfo.processInfo.processIdentifier)-\(appTempCounter)")
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    appTempDirectories.append(dir)
     return dir
 }
 
+func appCleanupTempDirectories() {
+    for directory in appTempDirectories {
+        try? FileManager.default.removeItem(at: directory)
+    }
+    appTempDirectories.removeAll()
+}
+
+@discardableResult
 func appWriteFile(named name: String, size: Int, in dir: URL) -> URL {
     let url = dir.appendingPathComponent(name)
     try! Data(repeating: 0x41, count: size).write(to: url)
@@ -25,15 +35,23 @@ func appWriteFile(named name: String, size: Int, in dir: URL) -> URL {
 final class ModelManagerTests: XCTestCase {
 
     private var tempDir: URL!
+    private var originalModelsDirectory: String?
 
     override func setUp() {
         super.setUp()
+        originalModelsDirectory = UserDefaults.standard.string(forKey: "customModelsDirectory")
         tempDir = appMakeTempDirectory()
         PathResolver.setCustomModelsDirectory(tempDir)
     }
 
     override func tearDown() {
-        PathResolver.resetModelsDirectory()
+        if let originalModelsDirectory {
+            UserDefaults.standard.set(originalModelsDirectory, forKey: "customModelsDirectory")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "customModelsDirectory")
+        }
+        try? FileManager.default.removeItem(at: tempDir)
+        appCleanupTempDirectories()
         super.tearDown()
     }
 
@@ -136,19 +154,31 @@ final class ModelManagerTests: XCTestCase {
 
 final class PathResolverTests: XCTestCase {
 
+    private var originalModelsDirectory: String?
+
+    override func setUp() {
+        super.setUp()
+        originalModelsDirectory = UserDefaults.standard.string(forKey: "customModelsDirectory")
+    }
+
     override func tearDown() {
-        PathResolver.resetModelsDirectory()
+        if let originalModelsDirectory {
+            UserDefaults.standard.set(originalModelsDirectory, forKey: "customModelsDirectory")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "customModelsDirectory")
+        }
+        appCleanupTempDirectories()
         super.tearDown()
     }
 
     func testDefaultPathsComposeFromHome() {
         PathResolver.resetModelsDirectory()
         let home = FileManager.default.homeDirectoryForCurrentUser
-        XCTAssertEqual(PathResolver.dataRoot, home.appendingPathComponent(".ds4-launcher"))
-        XCTAssertEqual(PathResolver.binDir, home.appendingPathComponent(".ds4-launcher/bin"))
+        XCTAssertEqual(PathResolver.dataRoot, home.appendingPathComponent(".ds4-launcher", isDirectory: true))
+        XCTAssertEqual(PathResolver.binDir, home.appendingPathComponent(".ds4-launcher/bin", isDirectory: true))
         XCTAssertEqual(PathResolver.configFile, home.appendingPathComponent(".config/ds4-launcher/config.json"))
         XCTAssertEqual(PathResolver.serverBinary, home.appendingPathComponent(".ds4-launcher/bin/ds4-server"))
-        XCTAssertEqual(PathResolver.modelsDir, home.appendingPathComponent(".ds4-launcher/models"))
+        XCTAssertEqual(PathResolver.modelsDir, home.appendingPathComponent(".ds4-launcher/models", isDirectory: true))
     }
 
     func testSetCustomModelsDirectoryAndReset() {
@@ -163,7 +193,7 @@ final class PathResolverTests: XCTestCase {
         PathResolver.resetModelsDirectory()
         XCTAssertFalse(PathResolver.hasCustomModelsDirectory)
         XCTAssertEqual(PathResolver.modelsDir, FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".ds4-launcher/models"))
+            .appendingPathComponent(".ds4-launcher/models", isDirectory: true))
     }
 
     func testPartFileURLUsesModelsDir() {

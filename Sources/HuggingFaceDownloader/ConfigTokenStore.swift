@@ -42,6 +42,16 @@ public final class ConfigTokenStore {
         return token
     }
 
+    /// Discards the in-memory value and reloads the token after another
+    /// writer has updated the shared config file.
+    public func reload() {
+        cacheLock.lock()
+        cachedToken = nil
+        didLoadToken = false
+        cacheLock.unlock()
+        _ = load()
+    }
+
     public func delete() throws {
         try save("")
     }

@@ -44,8 +44,8 @@ struct TrayMenu: View {
 
     private var modelInfoSection: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let model = modelManager.selectedModel {
-                Text(model.name)
+            if let modelName = modelName {
+                Text(modelName)
                     .font(.caption)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -54,8 +54,18 @@ struct TrayMenu: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if serverManager.config.enableMtp, let mtp = modelManager.selectedMtpModel {
-                Text("MTP: \(mtp.name)")
+            if serverManager.config.enableMtp,
+               !serverManager.config.useEmbeddedMtp,
+               let mtpName = mtpModelName {
+                Text("MTP: \(mtpName)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            if serverManager.config.enableVision, let visionName = visionModelName {
+                Text("Vision: \(visionName)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -138,9 +148,6 @@ struct TrayMenu: View {
             Button("Open Config File") {
                 NSWorkspace.shared.open(PathResolver.configFile)
             }
-            Button("Open Logs") {
-                NSWorkspace.shared.open(PathResolver.dataRoot)
-            }
             SettingsLink {
                 Text("Settings")
             }
@@ -154,9 +161,9 @@ struct TrayMenu: View {
     private var showSection: some View {
         Button("Show DwarfStarLauncher") {
             openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
             dismiss()
         }
-        .keyboardShortcut("s", modifiers: .command)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
@@ -172,6 +179,25 @@ struct TrayMenu: View {
     }
 
     // MARK: - Helpers
+
+    private var modelName: String? {
+        modelManager.selectedModel?.name ?? filename(for: serverManager.config.modelPath)
+    }
+
+    private var mtpModelName: String? {
+        modelManager.selectedMtpModel?.name ?? filename(for: serverManager.config.mtpModelPath)
+    }
+
+    private var visionModelName: String? {
+        guard let path = serverManager.config.visionEncoderPath else { return nil }
+        return modelManager.selectedVisionModel?.name ?? filename(for: path)
+    }
+
+    private func filename(for path: String) -> String? {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(fileURLWithPath: trimmed).lastPathComponent
+    }
 
     private func colorForStatus(_ status: ServerStatus) -> Color {
         switch status {

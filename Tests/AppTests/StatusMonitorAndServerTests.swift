@@ -4,6 +4,11 @@ import Foundation
 
 final class StatusMonitorTests: XCTestCase {
 
+    override func tearDown() {
+        appCleanupTempDirectories()
+        super.tearDown()
+    }
+
     private func makeMetricsStore() -> LifetimeMetricsStore {
         let directory = appMakeTempDirectory()
         return LifetimeMetricsStore(fileURL: directory.appendingPathComponent("lifetime_metrics.json"))
@@ -49,6 +54,32 @@ final class StatusMonitorTests: XCTestCase {
         XCTAssertEqual(monitor.lifetimeMetrics.averageGenerationTokensPerSecond ?? 0, 15, accuracy: 0.001)
     }
 
+    func testGenerationWithoutElapsedUsesPositiveSpeedDuration() {
+        let monitor = StatusMonitor(lifetimeMetricsStore: makeMetricsStore())
+
+        monitor.parse("gen=5 decoding chunk=10.00 t/s avg=10.00 t/s")
+
+        XCTAssertEqual(monitor.lifetimeMetrics.generatedTokenCount, 5)
+        XCTAssertEqual(monitor.lifetimeMetrics.timedGeneratedTokenCount, 5)
+        XCTAssertEqual(monitor.lifetimeMetrics.generationDurationSeconds, 0.5, accuracy: 0.001)
+        XCTAssertEqual(monitor.lifetimeMetrics.averageGenerationTokensPerSecond ?? 0, 10, accuracy: 0.001)
+    }
+
+    func testZeroGenerationSpeedDoesNotCreateInfiniteDurationOrBreakPersistence() throws {
+        let store = makeMetricsStore()
+        let monitor = StatusMonitor(lifetimeMetricsStore: store)
+
+        monitor.parse("gen=5 decoding chunk=0.00 t/s avg=0.00 t/s")
+        monitor.flushLifetimeMetrics()
+
+        XCTAssertEqual(monitor.lifetimeMetrics.generatedTokenCount, 5)
+        XCTAssertEqual(monitor.lifetimeMetrics.timedGeneratedTokenCount, 0)
+        XCTAssertEqual(monitor.lifetimeMetrics.generationDurationSeconds, 0)
+        XCTAssertNil(monitor.lifetimeMetrics.averageGenerationTokensPerSecond)
+        XCTAssertNoThrow(try JSONEncoder().encode(monitor.lifetimeMetrics))
+        XCTAssertEqual(store.load(), monitor.lifetimeMetrics)
+    }
+
     func testLifetimeMetricsLoadAcrossMonitorInstances() {
         let store = makeMetricsStore()
         let firstMonitor = StatusMonitor(lifetimeMetricsStore: store)
@@ -72,6 +103,38 @@ final class StatusMonitorTests: XCTestCase {
 
         XCTAssertEqual(monitor.lifetimeMetrics.prefilledTokenCount, 200)
         XCTAssertEqual(monitor.lifetimeMetrics.averagePrefillTokensPerSecond ?? 0, 200.0 / 3.0, accuracy: 0.001)
+    }
+
+    func testUntimedTokensDoNotAffectLifetimeAverages() {
+        var metrics = LifetimeMetrics()
+
+        metrics.addGeneration(tokens: 10, duration: nil)
+        metrics.addGeneration(tokens: 20, duration: 2)
+
+        XCTAssertEqual(metrics.generatedTokenCount, 30)
+        XCTAssertEqual(metrics.timedGeneratedTokenCount, 20)
+        XCTAssertEqual(metrics.generationDurationSeconds, 2)
+        XCTAssertEqual(metrics.averageGenerationTokensPerSecond ?? 0, 10, accuracy: 0.001)
+    }
+
+    func testLifetimeMetricsDecodeRejectsNegativeAndNonFiniteValues() throws {
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "infinity",
+            negativeInfinity: "-infinity",
+            nan: "nan"
+        )
+        let data = Data(#"{"prefilledTokenCount":-10,"generatedTokenCount":5,"timedGeneratedTokenCount":99,"prefillDurationSeconds":"infinity","generationDurationSeconds":"-infinity"}"#.utf8)
+
+        let metrics = try decoder.decode(LifetimeMetrics.self, from: data)
+
+        XCTAssertEqual(metrics.prefilledTokenCount, 0)
+        XCTAssertEqual(metrics.generatedTokenCount, 5)
+        XCTAssertEqual(metrics.timedGeneratedTokenCount, 0)
+        XCTAssertEqual(metrics.prefillDurationSeconds, 0)
+        XCTAssertEqual(metrics.generationDurationSeconds, 0)
+        XCTAssertNil(metrics.averagePrefillTokensPerSecond)
+        XCTAssertNil(metrics.averageGenerationTokensPerSecond)
     }
 
     func testResetClearsLiveMetricsButKeepsLifetimeMetrics() {
@@ -143,6 +206,11 @@ final class ServerManagerTests: XCTestCase {
 
     private let manager = ServerManager(statusMonitor: StatusMonitor())
 
+    override func tearDown() {
+        appCleanupTempDirectories()
+        super.tearDown()
+    }
+
     func testClassifyTiming() {
         XCTAssertEqual(manager.classify("generation tokens 12.3 t/s"), .timing)
     }
@@ -185,6 +253,16 @@ final class ServerManagerTests: XCTestCase {
         XCTAssertEqual(manager.logLines.last?.text, "line 11999")
         // The oldest lines were trimmed away, keeping the most recent 10k.
         XCTAssertEqual(manager.logLines.first?.text, "line 2000")
+    }
+
+    func testPipeAccumulatorReassemblesSplitLinesAndUTF8() {
+        let accumulator = ServerLogLineAccumulator()
+        XCTAssertEqual(accumulator.append(Data("prefill chunk".utf8)), [])
+        XCTAssertEqual(accumulator.append(Data("=1.0 t/s\nnext ".utf8)), ["prefill chunk=1.0 t/s"])
+
+        let emoji = Array("🙂".utf8)
+        XCTAssertEqual(accumulator.append(Data(emoji.prefix(2))), [])
+        XCTAssertEqual(accumulator.append(Data(emoji.dropFirst(2)) + Data(" done\n".utf8)), ["next 🙂 done"])
     }
 
     func testPersistModelPathsMergesWithoutClobberingOtherKeys() throws {
@@ -240,6 +318,28 @@ final class ServerManagerTests: XCTestCase {
         XCTAssertEqual(store.load(ServerConfig.self)?.modelPath, "/models/main.gguf")
     }
 
+    func testPersistSettingsPreservesImportPathAndUnknownKeys() throws {
+        let configURL = appMakeTempDirectory().appendingPathComponent("config.json")
+        let store = ConfigStore(fileURL: configURL)
+        try store.updateJSONObject { object in
+            object["importPath"] = "/tmp/imported-ds4"
+            object["serverBinaryPath"] = "/tmp/ds4-server"
+            object["futureSetting"] = "keep-me"
+        }
+
+        let manager = ServerManager(statusMonitor: StatusMonitor(), configStore: store)
+        var settings = manager.config
+        settings.port = 4321
+        settings.hfToken = "token"
+        try manager.persistSettings(settings)
+
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as! [String: Any]
+        XCTAssertEqual(raw["importPath"] as? String, "/tmp/imported-ds4")
+        XCTAssertEqual(raw["serverBinaryPath"] as? String, "/tmp/ds4-server")
+        XCTAssertEqual(raw["futureSetting"] as? String, "keep-me")
+        XCTAssertEqual(raw["port"] as? Int, 4321)
+    }
+
     func testMissingBinaryProducesActionableError() {        let configURL = appMakeTempDirectory().appendingPathComponent("config.json")
         let manager = ServerManager(
             statusMonitor: StatusMonitor(),
@@ -266,7 +366,8 @@ final class ServerManagerTests: XCTestCase {
             serverBinaryResolver: { _ in URL(fileURLWithPath: "/bin/sh") }
         )
         var config = ServerConfig()
-        config.modelPath = "/tmp/model.gguf"
+        config.modelPath = configURL.deletingLastPathComponent().appendingPathComponent("model.gguf").path
+        try? Data("GGUF".utf8).write(to: URL(fileURLWithPath: config.modelPath))
         config.enableVision = true
         config.visionEncoderPath = "/tmp/does-not-exist-vision-encoder.gguf"
         config.enableMtp = false
@@ -293,6 +394,8 @@ final class ServerManagerTests: XCTestCase {
         )
         var config = ServerConfig()
         config.serverBinaryPath = script.path
+        config.modelPath = directory.appendingPathComponent("model.gguf").path
+        try Data("GGUF".utf8).write(to: URL(fileURLWithPath: config.modelPath))
         config.enableMtp = false
         defer { manager.stopSynchronously() }
 

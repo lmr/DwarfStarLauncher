@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import CryptoKit
 @testable import App
 import HuggingFaceDownloader
 
@@ -39,10 +40,20 @@ private final class MockDownloadURLProtocol: URLProtocol {
 
 private struct StubDownloadClient: HuggingFaceClient {
     let dataForPath: (String) -> Data
+    let metadataForPath: ((String, Data) -> ResolvedFilePath)?
+
+    init(
+        dataForPath: @escaping (String) -> Data,
+        metadataForPath: ((String, Data) -> ResolvedFilePath)? = nil
+    ) {
+        self.dataForPath = dataForPath
+        self.metadataForPath = metadataForPath
+    }
 
     func resolveFilePath(repo: String, path: String) async throws -> ResolvedFilePath {
         let data = dataForPath(path)
-        return ResolvedFilePath(path: path, size: Int64(data.count), oid: "", lfs: nil)
+        return metadataForPath?(path, data)
+            ?? ResolvedFilePath(path: path, size: Int64(data.count), oid: "", lfs: nil)
     }
 
     func resolveDownloadUrl(repo: String, path: String) async throws -> DownloadUrl {
@@ -61,9 +72,11 @@ final class ModelDownloaderDownloadedStateTests: XCTestCase {
 
     private var tempDir: URL!
     private var downloader: ModelDownloader!
+    private var originalModelsDirectory: String?
 
     override func setUp() {
         super.setUp()
+        originalModelsDirectory = UserDefaults.standard.string(forKey: "customModelsDirectory")
         tempDir = appMakeTempDirectory()
         PathResolver.setCustomModelsDirectory(tempDir)
         downloader = ModelDownloader()
@@ -71,7 +84,13 @@ final class ModelDownloaderDownloadedStateTests: XCTestCase {
 
     override func tearDown() {
         MockDownloadURLProtocol.reset()
-        PathResolver.resetModelsDirectory()
+        if let originalModelsDirectory {
+            UserDefaults.standard.set(originalModelsDirectory, forKey: "customModelsDirectory")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "customModelsDirectory")
+        }
+        try? FileManager.default.removeItem(at: tempDir)
+        appCleanupTempDirectories()
         super.tearDown()
     }
 
@@ -88,7 +107,9 @@ final class ModelDownloaderDownloadedStateTests: XCTestCase {
         // A file matching a catalog name but not its (large) size must not be
         // considered downloaded. Deterministic: the size check never matches.
         appWriteFile(named: DownloadTarget.ds4fQ2.files[0].localName, size: 10, in: tempDir)
-        downloader.refreshDownloadedFiles()
+        let scan = expectation(description: "downloaded files scanned")
+        downloader.refreshDownloadedFiles { scan.fulfill() }
+        wait(for: [scan], timeout: 1)
         XCTAssertFalse(downloader.isDownloaded(.ds4fQ2))
         XCTAssertEqual(downloader.downloadedFileCount(for: .ds4fQ2), 0)
     }
@@ -199,15 +220,77 @@ final class ModelDownloaderDownloadedStateTests: XCTestCase {
         XCTAssertEqual(MockDownloadURLProtocol.requests.count, 2)
     }
 
+    func testMultiFileDownloadSkipsAlreadyCompleteShard() throws {
+        let first = Data("GGUF-first-shard".utf8)
+        let second = Data("GGUF-second-shard-with-a-different-size".utf8)
+        let target = DownloadTarget.proQ4Split
+        let secondFile = target.files[1]
+        let secondURL = PathResolver.modelsDirectory(for: target.storageKind)
+            .appendingPathComponent(secondFile.localName)
+        try second.write(to: secondURL)
+        MockDownloadURLProtocol.responseData = first
+        MockDownloadURLProtocol.responseProvider = { _ in first }
+
+        let downloader = makeDownloader(data: first) { path in
+            path.contains("Layers00-30") ? first : second
+        }
+        downloader.availableTargets = [target]
+        let expectation = expectation(description: "multi-file resume completion")
+        downloader.onDownloadComplete = { _ in expectation.fulfill() }
+
+        downloader.download(target: target)
+        wait(for: [expectation], timeout: 2)
+
+        XCTAssertEqual(MockDownloadURLProtocol.requests.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: PathResolver.modelsDirectory(for: target.storageKind)
+                .appendingPathComponent(target.files[0].localName).path
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secondURL.path))
+    }
+
+    func testDownloadUsesLfsSizeAndSha256OidForIntegrity() {
+        let payload = Data("GGUF-lfs-payload".utf8)
+        let sha256 = SHA256.hash(data: payload)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let downloader = makeDownloader(data: payload, metadataForPath: { path, data in
+            ResolvedFilePath(
+                path: path,
+                size: 1,
+                oid: String(repeating: "a", count: 40),
+                lfs: LfsInfo(oid: sha256, size: Int64(data.count), url: nil)
+            )
+        })
+        downloader.availableTargets = [.ds4fDspark]
+
+        let expectation = expectation(description: "LFS metadata completion")
+        downloader.onDownloadComplete = { target in
+            XCTAssertEqual(target, .ds4fDspark)
+            expectation.fulfill()
+        }
+
+        downloader.download(target: .ds4fDspark)
+        wait(for: [expectation], timeout: 2)
+
+        let key = "\(DownloadTarget.ds4fDspark.repo)/\(DownloadTarget.ds4fDspark.files[0].remoteName)"
+        XCTAssertEqual(downloader.resolvedSizes[DownloadTarget.ds4fDspark.rawValue], Int64(payload.count))
+        XCTAssertEqual(downloader.resolvedOids[key], sha256)
+    }
+
     private func makeDownloader(
         data: Data,
-        dataForPath: ((String) -> Data)? = nil
+        dataForPath: ((String) -> Data)? = nil,
+        metadataForPath: ((String, Data) -> ResolvedFilePath)? = nil
     ) -> ModelDownloader {
         MockDownloadURLProtocol.responseData = data
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockDownloadURLProtocol.self]
         return ModelDownloader(
-            huggingFaceClient: StubDownloadClient(dataForPath: dataForPath ?? { _ in data }),
+            huggingFaceClient: StubDownloadClient(
+                dataForPath: dataForPath ?? { _ in data },
+                metadataForPath: metadataForPath
+            ),
             tokenStore: ConfigTokenStore(fileURL: tempDir.appendingPathComponent("config.json")),
             sessionConfiguration: config
         )

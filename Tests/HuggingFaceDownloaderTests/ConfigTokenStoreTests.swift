@@ -14,6 +14,7 @@ final class ConfigTokenStoreTests: XCTestCase {
 
     override func tearDown() {
         resetTokenCache()
+        cleanupTempDirectories()
         super.tearDown()
     }
 

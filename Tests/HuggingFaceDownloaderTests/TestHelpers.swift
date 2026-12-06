@@ -15,7 +15,21 @@ final class MockURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.requests.append(request)
+        var capturedRequest = request
+        if let bodyStream = request.httpBodyStream {
+            bodyStream.open()
+            defer { bodyStream.close() }
+
+            var body = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while bodyStream.hasBytesAvailable {
+                let count = bodyStream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(buffer, count: count)
+            }
+            capturedRequest.httpBody = body
+        }
+        Self.requests.append(capturedRequest)
         guard let handler = Self.requestHandler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
@@ -44,21 +58,30 @@ func makeMockSession() -> URLSession {
     return URLSession(configuration: config)
 }
 
-func makeResponse(request: URLRequest, status: Int) -> HTTPURLResponse {
+func makeResponse(request: URLRequest, status: Int, headers: [String: String] = [:]) -> HTTPURLResponse {
     HTTPURLResponse(url: request.url ?? URL(string: "https://huggingface.co")!,
-                    statusCode: status, httpVersion: "HTTP/1.1", headerFields: [:])!
+                    statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
 }
 
 // MARK: - Temp file helpers
 
 var tempCounter = 0
+var createdTempDirectories: [URL] = []
 
 func makeTempDirectory() -> URL {
     tempCounter += 1
     let dir = FileManager.default.temporaryDirectory
         .appendingPathComponent("DwarfStarTests-\(ProcessInfo.processInfo.processIdentifier)-\(tempCounter)")
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    createdTempDirectories.append(dir)
     return dir
+}
+
+func cleanupTempDirectories() {
+    for directory in createdTempDirectories {
+        try? FileManager.default.removeItem(at: directory)
+    }
+    createdTempDirectories.removeAll()
 }
 
 func makeTempConfigURL() -> URL {

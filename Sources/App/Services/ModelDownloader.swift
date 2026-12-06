@@ -12,6 +12,8 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
     var availableTargets: [DownloadTarget] = DownloadTarget.allCases
     var resolvedSizes: [String: Int64] = [:]
     var resolvedOids: [String: String] = [:]
+    var resolvedFileSizes: [String: Int64] = [:]
+    private(set) var targetErrors: [DownloadTarget: DownloadState] = [:]
     private(set) var partialFiles: Set<String> = []
     var onDownloadComplete: ((DownloadTarget) -> Void)?
     var onDownloadError: ((String) -> Void)?
@@ -54,6 +56,11 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
             .appendingPathComponent(".ds4-launcher/cache/model_oids.json")
     }
 
+    private static var metadataCacheURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ds4-launcher/cache/model_metadata.json")
+    }
+
     init(
         huggingFaceClient: HuggingFaceClient = DefaultHuggingFaceClient(),
         tokenStore: ConfigTokenStore = ConfigTokenStore(),
@@ -70,17 +77,19 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
 
         super.init()
         loadOidCache()
+        loadMetadataCache()
         refreshDownloadedFiles()
         refreshPartialFiles()
     }
 
     // MARK: - Downloaded and partial file state
 
-    func refreshDownloadedFiles() {
+    func refreshDownloadedFiles(completion: (() -> Void)? = nil) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let complete = self?.completedFileNames() ?? []
             DispatchQueue.main.async {
                 self?.downloadedFiles = complete
+                completion?()
             }
         }
     }
@@ -94,9 +103,8 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         }
     }
 
-    /// True when every file of the target is present on disk at a known full
-    /// catalog size. The catalog fallback is intentional because resolved
-    /// sizes are session-local and are not persisted with the model files.
+    /// True when every file of the target is present on disk at its resolved
+    /// size (falling back to the catalog size) and has a valid GGUF header.
     func isDownloaded(_ target: DownloadTarget) -> Bool {
         target.files.allSatisfy { downloadedFiles.contains($0.localName) }
     }
@@ -123,10 +131,12 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
                 if urls.contains(where: { url in
                     guard fm.fileExists(atPath: url.path),
                           let attrs = try? fm.attributesOfItem(atPath: url.path),
-                          let size = attrs[.size] as? Int64 else {
+                          let rawSize = attrs[.size] as? NSNumber else {
                         return false
                     }
-                    return size == file.size
+                    let key = "\(target.repo)/\(file.remoteName)"
+                    let expectedSize = resolvedFileSizes[key] ?? file.size
+                    return rawSize.int64Value == expectedSize && verifyMagicHeader(at: url)
                 }) {
                     result.insert(file.localName)
                 }
@@ -165,6 +175,14 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
 
         isStartingDownload = true
         currentTarget = target
+        targetErrors[target] = nil
+        downloadState = .progress(
+            percent: 0,
+            bytesDownloaded: 0,
+            totalBytes: 0,
+            speedBytesPerSec: 0,
+            etaSeconds: 0
+        )
         operationID += 1
         let thisOperation = operationID
 
@@ -201,7 +219,8 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
                         repo: target.repo,
                         path: file.remoteName
                     )
-                    return (key, resolved?.size ?? file.size, resolved?.oid, file.localName)
+                    let size = resolved?.lfs?.size ?? resolved?.size ?? file.size
+                    return (key, size, resolved?.sha256, file.localName)
                 }
             }
 
@@ -216,9 +235,9 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         var oids: [String: String] = [:]
         for (key, size, oid, localName) in entries {
             sizes[localName] = size
-            if let oid, !oid.isEmpty {
+            if let oid, Self.isSHA256(oid) {
                 oids[key] = oid
-            } else if let cachedOID = cachedOids[key] {
+            } else if let cachedOID = cachedOids[key], Self.isSHA256(cachedOID) {
                 oids[key] = cachedOID
             }
         }
@@ -227,32 +246,15 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
 
         await MainActor.run {
             self.resolvedSizes[target.rawValue] = total
+            for (key, size, _, _) in entries {
+                self.resolvedFileSizes[key] = size
+            }
             self.resolvedOids.merge(metadataOids) { _, new in new }
             self.saveOidCache()
+            self.saveMetadataCache()
         }
 
         return TargetMetadata(totalSize: total, fileSizes: sizes, oids: metadataOids)
-    }
-
-    func refreshSizes() async {
-        let entries = await withTaskGroup(of: (String, Int64).self, returning: [(String, Int64)].self) { group in
-            for target in DownloadTarget.allCases {
-                group.addTask {
-                    let metadata = await self.resolveMetadata(for: target)
-                    return (target.rawValue, metadata.totalSize)
-                }
-            }
-            var values: [(String, Int64)] = []
-            for await entry in group {
-                values.append(entry)
-            }
-            return values
-        }
-        await MainActor.run {
-            for (target, size) in entries {
-                self.resolvedSizes[target] = size
-            }
-        }
     }
 
     private func beginTransfer(target: DownloadTarget, metadata: TargetMetadata, operationID: Int) {
@@ -274,10 +276,23 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
             return
         }
 
+        PathResolver.ensureDirectoriesExist()
         let file = target.files[activeFileIndex]
+        currentFileExpectedSize = fileSizes[file.localName] ?? file.size
+        let finalURL = PathResolver.modelsDirectory(for: target.storageKind)
+            .appendingPathComponent(file.localName)
+        if isCompleteFile(at: finalURL, expectedSize: currentFileExpectedSize) {
+            cumulativeBytes += currentFileExpectedSize
+            activeFileIndex += 1
+            DispatchQueue.main.async { [weak self] in
+                self?.downloadedFiles.insert(file.localName)
+            }
+            beginCurrentFile()
+            return
+        }
+
         let url = PathResolver.partFileURL(for: file.localName, in: target.storageKind)
         partURL = url
-        currentFileExpectedSize = fileSizes[file.localName] ?? file.size
         expectedTotalSize = max(expectedTotalSize, 0)
 
         // Resume a legacy root-level partial download in its new category
@@ -324,7 +339,12 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         resumeRangeRejected = false
         resumeOffsetRequested = offset
 
-        var request = URLRequest(url: buildHFDownloadURL(target: target, file: file))
+        guard let downloadURL = buildHFDownloadURL(target: target, file: file) else {
+            let message = "Could not construct a valid Hugging Face download URL"
+            failTransfer(message: message, state: .error(message: message))
+            return
+        }
+        var request = URLRequest(url: downloadURL)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         if offset > 0 {
             request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
@@ -344,6 +364,16 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
 
         publishProgress()
         refreshPartialFiles()
+    }
+
+    private func isCompleteFile(at url: URL, expectedSize: Int64) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let rawSize = attrs[.size] as? NSNumber,
+              rawSize.int64Value == expectedSize else {
+            return false
+        }
+        return verifyMagicHeader(at: url)
     }
 
     // MARK: - Cancellation
@@ -385,10 +415,26 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         return nil
     }
 
-    private func buildHFDownloadURL(target: DownloadTarget, file: ModelFile?) -> URL {
+    private func buildHFDownloadURL(target: DownloadTarget, file: ModelFile?) -> URL? {
         let fileName = file?.remoteName ?? target.rawValue
-        return URL(string: "https://huggingface.co/\(target.repo)/resolve/main/\(fileName)")!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "huggingface.co"
+        components.percentEncodedPath = "/" + [target.repo, "resolve", "main", fileName]
+            .flatMap { $0.split(separator: "/", omittingEmptySubsequences: true) }
+            .map { segment in
+                String(segment).addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed)
+            }
+            .compactMap { $0 }
+            .joined(separator: "/")
+        return components.url
     }
+
+    private static let urlPathSegmentAllowed: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~!$&'()*+,;=:@")
+        return allowed
+    }()
 
     // MARK: - Integrity
 
@@ -405,7 +451,7 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
     private func checkIntegrity(at fileURL: URL, expectedSize: Int64, oidKey: String) -> Bool {
         if expectedSize > 0 {
             let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-            guard let size = attrs?[.size] as? Int64, size == expectedSize else { return false }
+            guard let size = attrs?[.size] as? NSNumber, size.int64Value == expectedSize else { return false }
         }
         guard verifyMagicHeader(at: fileURL) else { return false }
         if let expectedHash = fileOids[oidKey] {
@@ -426,16 +472,26 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         return hasher.finalize().compactMap { String(format: "%02x", $0) }.joined()
     }
 
+    private static func isSHA256(_ value: String) -> Bool {
+        value.count == 64 && value.allSatisfy(\.isHexDigit)
+    }
+
     // MARK: - URLSession delegate
 
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
-        didReceive response: URLResponse
-    ) async -> URLSession.ResponseDisposition {
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard session === self.session, dataTask === self.task else {
+            completionHandler(.cancel)
+            return
+        }
         guard let response = response as? HTTPURLResponse else {
             pendingResponseError = "Invalid response from Hugging Face Hub."
-            return .cancel
+            completionHandler(.cancel)
+            return
         }
 
         if response.statusCode == 200 || response.statusCode == 206 {
@@ -446,17 +502,20 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
                 resumeRangeRejected = true
                 closeOutputFile()
                 if let partURL { try? FileManager.default.removeItem(at: partURL) }
-                return .cancel
+                completionHandler(.cancel)
+                return
             }
-            return .allow
+            completionHandler(.allow)
+            return
         }
 
         pendingResponseError = Self.httpErrorMessage(statusCode: response.statusCode)
-        return .cancel
+        completionHandler(.cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !transferCancelled, let outputFile else { return }
+        guard session === self.session, dataTask === self.task,
+              !transferCancelled, let outputFile else { return }
 
         do {
             try outputFile.write(contentsOf: data)
@@ -478,6 +537,7 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard session === self.session, task === self.task else { return }
         guard let target = activeTarget else {
             finishSession()
             return
@@ -535,7 +595,11 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
         let finalURL = PathResolver.modelsDirectory(for: target.storageKind)
             .appendingPathComponent(file.localName)
         do {
-            try FileManager.default.moveItem(at: partURL, to: finalURL)
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: partURL)
+            } else {
+                try FileManager.default.moveItem(at: partURL, to: finalURL)
+            }
         } catch {
             let message = "Failed to finalize download: \(error.localizedDescription)"
             finishWithError(message: message, state: .error(message: message), sessionAlreadyFinished: true)
@@ -676,6 +740,9 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
                   self.currentTarget == transferTarget else { return }
             self.currentTarget = nil
             self.isStartingDownload = false
+            if let transferTarget {
+                self.targetErrors[transferTarget] = state
+            }
             self.downloadState = state
             self.onDownloadError?(message)
             self.refreshPartialFiles()
@@ -695,6 +762,7 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
                   self.currentTarget == target else { return }
             self.currentTarget = nil
             self.isStartingDownload = false
+            self.targetErrors[target] = nil
             self.downloadState = .complete
             self.refreshDownloadedFiles()
             self.refreshPartialFiles()
@@ -707,7 +775,24 @@ final class ModelDownloader: NSObject, URLSessionDataDelegate {
     private func loadOidCache() {
         guard let data = try? Data(contentsOf: Self.oidCacheURL),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return }
-        resolvedOids = dict
+        resolvedOids = dict.filter { Self.isSHA256($0.value) }
+    }
+
+    private func loadMetadataCache() {
+        guard let data = try? Data(contentsOf: Self.metadataCacheURL),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Int64] else { return }
+        resolvedFileSizes = dict
+    }
+
+    private func saveMetadataCache() {
+        do {
+            let directory = Self.metadataCacheURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: resolvedFileSizes)
+            try data.write(to: Self.metadataCacheURL, options: .atomic)
+        } catch {
+            // Metadata caching is an optimization; a cache failure must not stop a download.
+        }
     }
 
     private func saveOidCache() {

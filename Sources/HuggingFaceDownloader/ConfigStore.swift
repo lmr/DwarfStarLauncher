@@ -6,7 +6,8 @@ import Foundation
 /// but all instances share the same process-wide lock. JSON-object
 /// read-modify-write updates therefore cannot lose fields when two callers
 /// save at the same time. Writes use a temporary file/rename via `.atomic`
-/// and tighten the resulting file permissions to owner-read/write only.
+/// and use owner-only permissions for both the directory and file before the
+/// new contents become visible.
 public final class ConfigStore {
     private static let lock = NSLock()
 
@@ -57,12 +58,27 @@ public final class ConfigStore {
         try FileManager.default.createDirectory(
             at: directory,
             withIntermediateDirectories: true,
-            attributes: nil
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
         )
-        try data.write(to: fileURL, options: .atomic)
         try FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: Int16(0o600))],
-            ofItemAtPath: fileURL.path
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: directory.path
         )
+
+        let temporaryURL = directory.appendingPathComponent(".config-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+        guard FileManager.default.createFile(
+            atPath: temporaryURL.path,
+            contents: nil,
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
+        ) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: temporaryURL.path])
+        }
+        try data.write(to: temporaryURL)
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: temporaryURL)
+        } else {
+            try FileManager.default.moveItem(at: temporaryURL, to: fileURL)
+        }
     }
 }

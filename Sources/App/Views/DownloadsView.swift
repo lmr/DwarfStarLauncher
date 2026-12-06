@@ -8,16 +8,6 @@ struct DownloadsView: View {
     /// (DeepSeek Flash) expanded and the rest collapsed.
     @State private var expanded: Set<DownloadCategory> = [.deepSeekFlash]
 
-    private var hasActiveDownloads: Bool {
-        modelDownloader.currentTarget != nil && modelDownloader.downloadState != .idle
-    }
-
-    private var hasCompletedDownloads: Bool {
-        modelDownloader.availableTargets.contains { target in
-            modelDownloader.isDownloaded(target)
-        }
-    }
-
     private var categories: [DownloadCategory] { DownloadCategory.allCases }
 
     var body: some View {
@@ -238,6 +228,7 @@ struct DownloadsView: View {
     @ViewBuilder
     private func actionRow(for target: DownloadTarget) -> some View {
         let state = modelDownloader.downloadState(for: target)
+        let anotherDownloadIsActive = modelDownloader.currentTarget != nil && modelDownloader.currentTarget != target
 
         HStack {
             switch state {
@@ -249,6 +240,8 @@ struct DownloadsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(anotherDownloadIsActive)
+                .help(anotherDownloadIsActive ? "Another download is in progress" : "")
 
             case .progress:
                 Button("Cancel") {
@@ -324,6 +317,9 @@ extension ModelDownloader {
     func downloadState(for target: DownloadTarget) -> DownloadState {
         if currentTarget == target {
             return downloadState
+        }
+        if let error = targetErrors[target] {
+            return error
         }
         // Check the in-memory downloaded-state (background-refreshed) rather than
         // the catalog's `downloaded` flag, which is never mutated.

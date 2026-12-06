@@ -17,10 +17,7 @@ let package = Package(
             dependencies: [
                 "HuggingFaceDownloader"
             ],
-            path: "Sources/App",
-            resources: [
-                .copy("../../Resources")
-            ]
+            path: "Sources/App"
         ),
         .testTarget(
             name: "HuggingFaceDownloaderTests",

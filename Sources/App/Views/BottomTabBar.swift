@@ -84,15 +84,15 @@ struct BottomTabBar: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
-                                .background(Capsule().fill(DesignTokens.danger))
-                                .offset(x: 10, y: -6)
+                                .background(Capsule().fill(DesignTokens.success))
+                                .offset(x: 14, y: -10)
                         }
 
                         if logHasError && tab == .log {
                             Circle()
                                 .fill(DesignTokens.danger)
                                 .frame(width: 8, height: 8)
-                                .offset(x: 12, y: -4)
+                                .offset(x: 14, y: 8)
                         }
                     }
 
@@ -144,7 +144,7 @@ struct BottomTabBar: View {
         )
         .shadow(
             color: DesignTokens.Elevation.low.color,
-            radius: DesignTokens.Elevation.low.y,
+            radius: DesignTokens.Elevation.low.radius,
             x: DesignTokens.Elevation.low.x,
             y: DesignTokens.Elevation.low.y
         )

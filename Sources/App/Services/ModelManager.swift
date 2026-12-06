@@ -15,6 +15,10 @@ final class ModelManager {
         isRefreshing = true
         defer { isRefreshing = false }
 
+        let selectedModelPath = selectedModel?.path
+        let selectedMtpModelPath = selectedMtpModel?.path
+        let selectedVisionModelPath = selectedVisionModel?.path
+
         let modelsDir = PathResolver.modelsDir
         let fileManager = FileManager.default
 
@@ -22,6 +26,9 @@ final class ModelManager {
             models = []
             mtpModels = []
             visionModels = []
+            selectedModel = nil
+            selectedMtpModel = nil
+            selectedVisionModel = nil
             return
         }
 
@@ -64,10 +71,29 @@ final class ModelManager {
             visionModels = makeModels(from: vision)
             mtpModels = makeModels(from: mtp)
             models = makeModels(from: main)
+
+            restoreSelection(
+                path: selectedModelPath,
+                models: &models,
+                selection: &selectedModel
+            )
+            restoreSelection(
+                path: selectedMtpModelPath,
+                models: &mtpModels,
+                selection: &selectedMtpModel
+            )
+            restoreSelection(
+                path: selectedVisionModelPath,
+                models: &visionModels,
+                selection: &selectedVisionModel
+            )
         } catch {
             models = []
             mtpModels = []
             visionModels = []
+            selectedModel = nil
+            selectedMtpModel = nil
+            selectedVisionModel = nil
         }
     }
 
@@ -87,7 +113,30 @@ final class ModelManager {
     }
 
     private func isVisionEncoderFilename(_ filename: String) -> Bool {
-        filename.localizedStandardContains("vision-encoder")
+        let normalized = filename.lowercased()
+        return normalized.contains("vision-encoder") || normalized.contains("mmproj")
+    }
+
+    private func restoreSelection(
+        path: String?,
+        models: inout [GGUFModel],
+        selection: inout GGUFModel?
+    ) {
+        guard let path else {
+            selection = nil
+            return
+        }
+
+        let normalized = Self.normalizedPath(path)
+        guard let index = models.firstIndex(where: { Self.normalizedPath($0.path) == normalized }) else {
+            selection = nil
+            return
+        }
+
+        for modelIndex in models.indices {
+            models[modelIndex].isSelected = modelIndex == index
+        }
+        selection = models[index]
     }
 
     func selectModel(_ model: GGUFModel) {
@@ -108,6 +157,13 @@ final class ModelManager {
         selectedVisionModel = model
         for i in visionModels.indices {
             visionModels[i].isSelected = visionModels[i].id == model.id
+        }
+    }
+
+    func clearVisionModelSelection() {
+        selectedVisionModel = nil
+        for i in visionModels.indices {
+            visionModels[i].isSelected = false
         }
     }
 

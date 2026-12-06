@@ -1,9 +1,6 @@
 import SwiftUI
 
 struct ContentView: View {
-    @Environment(ServerManager.self) private var serverManager
-    @Environment(StatusMonitor.self) private var statusMonitor
-    @Environment(ModelManager.self) private var modelManager
     @Environment(AppErrorManager.self) private var appErrorManager
     // MARK: - Shell State (owned by ContentView)
 
@@ -60,20 +57,6 @@ struct ContentView: View {
     }
 
     private func ensureDirectoriesExist() {
-        let fm = FileManager.default
-        let dirs = [
-            PathResolver.binDir,
-            PathResolver.modelsDir,
-            PathResolver.mainModelsDir,
-            PathResolver.mtpModelsDir,
-            PathResolver.visionModelsDir,
-            PathResolver.metalDir,
-            PathResolver.configRoot
-        ]
-        for dir in dirs {
-            if !fm.fileExists(atPath: dir.path) {
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            }
-        }
+        PathResolver.ensureDirectoriesExist()
     }
 }

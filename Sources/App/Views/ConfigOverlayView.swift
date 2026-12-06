@@ -44,14 +44,13 @@ struct ConfigOverlayView: View {
     @Environment(ConfigTokenStore.self) private var configTokenStore
 
     @State private var selectedGroup: SettingsGroup = .model
-    @State private var showFolderPicker = false
     @State private var persistTask: Task<Void, Never>? = nil
     @State private var savedStatusTask: Task<Void, Never>? = nil
     @State private var saveError: String?
     @State private var showSaved = false
     @State private var hostCustomMode = false
-    @State private var showModelsDirPicker = false
     @State private var didLoadConfig = false
+    @State private var hasPendingConfigChanges = false
 
     // Local config mirror for editing
     @State private var localModelPath = ""
@@ -72,6 +71,7 @@ struct ConfigOverlayView: View {
     // Interface group preferences (Log view font) — UI prefs, not ServerConfig
     @AppStorage("logFontFamily") private var logFontFamily = ""
     @AppStorage("logFontSize") private var logFontSize = 12
+    @AppStorage("customModelsDirectory") private var customModelsDirectory = ""
 
     private func loadConfigIfNeeded() {
         guard !didLoadConfig else { return }
@@ -143,28 +143,27 @@ struct ConfigOverlayView: View {
         .onAppear {
             loadConfigIfNeeded()
         }
-        .sheet(isPresented: $showModelsDirPicker) {
-            FolderPicker(completion: { url in
-                showModelsDirPicker = false
-                if let url {
-                    PathResolver.setCustomModelsDirectory(url)
-                    modelManager.refresh()
-                    debouncedPersist()
-                }
-            }, title: "Select Models Directory", prompt: "Choose")
+        .onChange(of: serverManager.config) { _, newConfig in
+            syncLocalConfigIfNeeded(from: newConfig)
         }
-        .sheet(isPresented: $showFolderPicker) {
-            FolderPicker { url in
-                showFolderPicker = false
-                if let url {
-                    projectImportManager.importFrom(url: url)
-                }
+        .onDisappear {
+            persistTask?.cancel()
+            savedStatusTask?.cancel()
+            if hasPendingConfigChanges {
+                persistConfig()
             }
+            persistTask = nil
+            savedStatusTask = nil
         }
-        .alert("Import Error", isPresented: .init(
-            get: { projectImportManager.alertMessage != nil },
-            set: { if !$0 { projectImportManager.alertMessage = nil } }
-        )) {
+        .alert(
+            "Import Error",
+            isPresented: Binding(
+                get: { projectImportManager.alertMessage != nil },
+                set: { if !$0 { projectImportManager.alertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
             Text(projectImportManager.alertMessage ?? "")
         }
     }
@@ -191,9 +190,10 @@ struct ConfigOverlayView: View {
                     }
                     .help("Click to change the base directory containing GGUF model files")
 
-                    if !PathResolver.hasCustomModelsDirectory {
+                    if PathResolver.hasCustomModelsDirectory {
                         Button("Reset to Default") {
                             PathResolver.resetModelsDirectory()
+                            customModelsDirectory = ""
                             modelManager.refresh()
                             debouncedPersist()
                         }
@@ -226,6 +226,20 @@ struct ConfigOverlayView: View {
             VisionModelPickerView(path: $localVisionEncoderPath)
                 .environment(modelManager)
                 .onChange(of: localVisionEncoderPath) { debouncedPersist() }
+
+            HStack(spacing: DesignTokens.Spacing.s2) {
+                Button("Browse…", action: chooseVisionEncoder)
+                    .controlSize(.small)
+
+                if localVisionEncoderPath != nil {
+                    Button("Clear") {
+                        localVisionEncoderPath = nil
+                        modelManager.clearVisionModelSelection()
+                        debouncedPersist()
+                    }
+                    .controlSize(.small)
+                }
+            }
 
             LabeledContent {
                 Text(PathResolver.visionModelsDir.path)
@@ -299,7 +313,10 @@ struct ConfigOverlayView: View {
                 TextField("Context", value: $localContextSize, format: .number)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 120)
-                    .onChange(of: localContextSize) { debouncedPersist() }
+                    .onChange(of: localContextSize) {
+                        localContextSize = max(localContextSize, 512)
+                        debouncedPersist()
+                    }
             } label: {
                 rowLabel("Context Size", caption: "Maximum context length (tokens)")
             }
@@ -342,7 +359,7 @@ struct ConfigOverlayView: View {
                         debouncedPersist()
                     }
             } label: {
-                rowLabel("Port", caption: "Server port (0–65535)")
+                rowLabel("Port", caption: "Server port (1–65535)")
             }
         } header: {
             Text("Server")
@@ -388,7 +405,10 @@ struct ConfigOverlayView: View {
                     TextField("Space", value: $localKvSpace, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
-                        .onChange(of: localKvSpace) { debouncedPersist() }
+                        .onChange(of: localKvSpace) {
+                            localKvSpace = max(localKvSpace, 0)
+                            debouncedPersist()
+                        }
                 } label: {
                     rowLabel("KV Disk Space (MB)", caption: "KV disk space allocation")
                 }
@@ -401,7 +421,7 @@ struct ConfigOverlayView: View {
     private var ds4Section: some View {
         Section {
             ImportStatusView(manager: projectImportManager) {
-                showFolderPicker = true
+                openProjectDirectoryPicker()
             }
         } header: {
             Text("DS4 Build")
@@ -412,7 +432,8 @@ struct ConfigOverlayView: View {
         Section {
             LabeledContent {
                 Picker("Log font family", selection: $logFontFamily) {
-                    ForEach(monospacedFontFamilies, id: \.self) { family in
+                    Text("System Monospace").tag("")
+                    ForEach(Self.monospacedFontFamilies, id: \.self) { family in
                         Text(family).tag(family)
                     }
                 }
@@ -434,12 +455,12 @@ struct ConfigOverlayView: View {
         }
     }
 
-    private var monospacedFontFamilies: [String] {
+    private static let monospacedFontFamilies: [String] = {
         NSFontManager.shared.availableFontFamilies.filter { family in
             guard let font = NSFont(name: family, size: 12) else { return false }
             return font.fontDescriptor.symbolicTraits.contains(.monoSpace)
         }
-    }
+    }()
 
     private func rowLabel(_ title: String, caption: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -451,7 +472,34 @@ struct ConfigOverlayView: View {
     }
 
     private func openModelsDirectoryPicker() {
-        showModelsDirPicker = true
+        let panel = NSOpenPanel()
+        panel.title = "Select Models Directory"
+        panel.message = "Choose the parent directory containing your model folders"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        customModelsDirectory = url.path
+        PathResolver.setCustomModelsDirectory(url)
+        modelManager.refresh()
+        debouncedPersist()
+    }
+
+    private func openProjectDirectoryPicker() {
+        let panel = NSOpenPanel()
+        panel.title = "Select DS4 Project"
+        panel.message = "Select the DS4 project root directory"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        projectImportManager.importFrom(url: url)
     }
 
     private func chooseVisionEncoder() {
@@ -472,8 +520,7 @@ struct ConfigOverlayView: View {
 
     // MARK: - Actions
 
-    private func persistConfig() {
-        saveError = nil
+    private func localSettingsConfig() -> ServerConfig {
         var config = serverManager.config
         config.modelPath = localModelPath
         config.visionEncoderPath = localVisionEncoderPath
@@ -482,29 +529,58 @@ struct ConfigOverlayView: View {
         config.mtpModelPath = localMtpModelPath
         config.enableMtp = localEnableMtp
         config.useEmbeddedMtp = localUseEmbeddedMtp
-        config.contextSize = localContextSize
+        config.contextSize = max(localContextSize, 512)
         config.power = Int(localPower)
         config.host = localHost
         config.port = clampPort(localPort)
-        config.kvSpace = localKvSpace
+        config.kvSpace = max(localKvSpace, 0)
         config.ssdStreaming = localSsdStreaming
         config.kvDiskPath = localKvDiskPath
+        return config
+    }
+
+    private func syncLocalConfigIfNeeded(from config: ServerConfig) {
+        guard !hasPendingConfigChanges else { return }
+        localModelPath = config.modelPath
+        localVisionEncoderPath = config.visionEncoderPath
+        localEnableVision = config.enableVision
+        localHfToken = config.hfToken
+        localMtpModelPath = config.mtpModelPath
+        localEnableMtp = config.enableMtp
+        localUseEmbeddedMtp = config.useEmbeddedMtp
+        localContextSize = config.contextSize
+        localPower = Double(config.power)
+        localHost = config.host
+        localPort = config.port
+        localKvSpace = config.kvSpace
+        localSsdStreaming = config.ssdStreaming
+        localKvDiskPath = config.kvDiskPath
+        hostCustomMode = config.host != "127.0.0.1"
+    }
+
+    private func persistConfig() {
+        saveError = nil
+        let config = localSettingsConfig()
 
         do {
-            // ConfigTokenStore is the owner of the token field. It uses the
-            // same serialized ConfigStore as the full config writer, and the
-            // shared instance keeps API clients' cache in sync with Settings.
-            try configTokenStore.save(localHfToken ?? "")
-            try serverManager.configStore.save(config)
-            serverManager.config = config
+            // Write all Settings-owned fields in one read-modify-write so
+            // ProjectImportManager's importPath and unknown config keys stay
+            // intact. Refresh the token cache after the shared write rather
+            // than performing a second write through ConfigTokenStore.
+            try serverManager.persistSettings(config)
+            configTokenStore.reload()
+            hasPendingConfigChanges = false
             showSaved = true
             savedStatusTask?.cancel()
-            savedStatusTask = Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                await MainActor.run {
+            savedStatusTask = Task { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    try Task.checkCancellation()
                     withAnimation(.easeOut(duration: 0.3)) {
-                        showSaved = false
+                            showSaved = false
                     }
+                } catch {
+                    return
                 }
             }
         } catch {
@@ -513,15 +589,22 @@ struct ConfigOverlayView: View {
     }
 
     private func debouncedPersist() {
+        guard localSettingsConfig() != serverManager.config else { return }
+        hasPendingConfigChanges = true
         persistTask?.cancel()
-        persistTask = Task {
-            try? await Task.sleep(nanoseconds: 500_000_000) // 500ms debounce
-            await MainActor.run { persistConfig() }
+        persistTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000) // 500ms debounce
+                try Task.checkCancellation()
+                persistConfig()
+            } catch {
+                return
+            }
         }
     }
 
     private func clampPort(_ value: Int) -> Int {
-        return min(max(value, 0), 65535)
+        return min(max(value, 1), 65535)
     }
 }
 
@@ -578,7 +661,6 @@ private struct ImportStatusView: View {
                     .disabled(manager.isImporting)
 
                     Button("Change") {
-                        manager.changePath()
                         onImport()
                     }
                     .controlSize(.regular)

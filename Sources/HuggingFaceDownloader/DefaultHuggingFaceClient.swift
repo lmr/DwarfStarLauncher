@@ -17,58 +17,109 @@ public final class DefaultHuggingFaceClient: HuggingFaceClient {
     }
 
     public func resolveFilePath(repo: String, path: String) async throws -> ResolvedFilePath {
-        let url = URL(string: "\(baseURL)/api/models/\(repo)/tree/main/\(path)")!
+        let url = try makeURL(pathComponents: ["api", "models", repo, "paths-info", "main"])
         var request = URLRequest(url: url)
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(PathsInfoRequest(paths: [path]))
         if let token = resolveToken() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
         let (data, response) = try await session.data(for: request)
+        _ = try validate(response)
 
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw HFClientError.fileNotFound
+        let entries = try JSONDecoder().decode([ResolvedFilePath].self, from: data)
+        guard let entry = entries.first(where: { $0.path == path }) else {
+            throw HFClientError.notFound
         }
-
-        let decoded = try JSONDecoder().decode(ResolvedFilePath.self, from: data)
-        return decoded
+        return entry
     }
 
     public func resolveDownloadUrl(repo: String, path: String) async throws -> DownloadUrl {
-        let url = URL(string: "\(baseURL)/api/models/\(repo)/resolve/main/\(path)")!
+        let url = try makeURL(pathComponents: [repo, "resolve", "main", path])
         var request = URLRequest(url: url)
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
-        request.setValue("redirect=false", forHTTPHeaderField: "X-Reference-Redirect")
+        request.httpMethod = "HEAD"
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
         if let token = resolveToken() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (_, response) = try await session.data(for: request)
+        let httpResponse = try validate(response)
+        let location = httpResponse.url?.absoluteString ?? url.absoluteString
 
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw HFClientError.downloadUrlNotFound
+        let linkedOID = httpResponse.value(forHTTPHeaderField: "X-Linked-Etag")?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        let linkedSize = httpResponse.value(forHTTPHeaderField: "X-Linked-Size")
+            .flatMap(Int64.init)
+        let lfs: LfsInfo?
+        if let linkedOID, let linkedSize {
+            lfs = LfsInfo(oid: linkedOID, size: linkedSize, url: nil)
+        } else {
+            lfs = nil
         }
 
-        let decoded = try JSONDecoder().decode(DownloadUrl.self, from: data)
-        return decoded
+        return DownloadUrl(location: location, lfs: lfs)
     }
 
     public func listFiles(repo: String, path: String = "") async throws -> [ResolvedFilePath] {
-        let url = URL(string: "\(baseURL)/api/models/\(repo)/tree/main/\(path)")!
+        var pathComponents = ["api", "models", repo, "tree", "main"]
+        if !path.isEmpty {
+            pathComponents.append(path)
+        }
+        let url = try makeURL(pathComponents: pathComponents)
         var request = URLRequest(url: url)
-        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = resolveToken() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
         let (data, response) = try await session.data(for: request)
+        _ = try validate(response)
+        return try JSONDecoder().decode([ResolvedFilePath].self, from: data)
+    }
 
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw HFClientError.fileNotFound
+    private struct PathsInfoRequest: Encodable {
+        let paths: [String]
+    }
+
+    private func makeURL(pathComponents: [String]) throws -> URL {
+        guard var components = URLComponents(string: baseURL) else {
+            throw HFClientError.invalidURL
         }
 
-        let decoded = try JSONDecoder().decode([ResolvedFilePath].self, from: data)
-        return decoded
+        let encodedPath = pathComponents
+            .flatMap { $0.split(separator: "/", omittingEmptySubsequences: true) }
+            .map { segment in
+                segment.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed)
+            }
+
+        guard encodedPath.allSatisfy({ $0 != nil }) else {
+            throw HFClientError.invalidURL
+        }
+        components.percentEncodedPath = "/" + encodedPath.compactMap { $0 }.joined(separator: "/")
+        guard let url = components.url else {
+            throw HFClientError.invalidURL
+        }
+        return url
+    }
+
+    private static let urlPathSegmentAllowed: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~!$&'()*+,;=:@")
+        return allowed
+    }()
+
+    private func validate(_ response: URLResponse) throws -> HTTPURLResponse {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw HFClientError.invalidResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw HFClientError.forStatusCode(httpResponse.statusCode)
+        }
+        return httpResponse
     }
 
     private func resolveToken() -> String? {
@@ -94,16 +145,41 @@ public final class DefaultHuggingFaceClient: HuggingFaceClient {
 
 // MARK: - Errors
 
-public enum HFClientError: LocalizedError {
-    case fileNotFound
-    case downloadUrlNotFound
+public enum HFClientError: LocalizedError, Equatable {
+    case unauthorized
+    case forbidden
+    case notFound
+    case rateLimited
+    case httpError(Int)
+    case invalidURL
+    case invalidResponse
+
+    fileprivate static func forStatusCode(_ statusCode: Int) -> HFClientError {
+        switch statusCode {
+        case 401: return .unauthorized
+        case 403: return .forbidden
+        case 404: return .notFound
+        case 429: return .rateLimited
+        default: return .httpError(statusCode)
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
-        case .fileNotFound:
+        case .unauthorized:
+            return "Authentication failed for Hugging Face Hub."
+        case .forbidden:
+            return "Access to this Hugging Face Hub resource is forbidden."
+        case .notFound:
             return "File not found on Hugging Face Hub."
-        case .downloadUrlNotFound:
-            return "Could not resolve download URL."
+        case .rateLimited:
+            return "Hugging Face Hub rate limit exceeded."
+        case .httpError(let statusCode):
+            return "Hugging Face Hub returned HTTP \(statusCode)."
+        case .invalidURL:
+            return "Could not construct a valid Hugging Face Hub URL."
+        case .invalidResponse:
+            return "Invalid response from Hugging Face Hub."
         }
     }
 }

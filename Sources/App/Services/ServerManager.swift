@@ -3,6 +3,38 @@ import SwiftUI
 import Network
 import HuggingFaceDownloader
 
+/// Buffers arbitrary pipe chunks until complete UTF-8-safe log lines are
+/// available. It is intentionally small and synchronous so each pipe can own
+/// one instance on the server pipe queue.
+final class ServerLogLineAccumulator {
+    private var buffer = Data()
+
+    func append(_ data: Data) -> [String] {
+        buffer.append(data)
+        return drainCompleteLines()
+    }
+
+    func finish() -> [String] {
+        guard !buffer.isEmpty else { return [] }
+        let line = String(decoding: buffer, as: UTF8.self)
+        buffer.removeAll(keepingCapacity: false)
+        return line.isEmpty ? [] : [line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))]
+    }
+
+    private func drainCompleteLines() -> [String] {
+        var lines: [String] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            var lineData = Data(buffer[..<newline])
+            if lineData.last == 0x0D {
+                lineData.removeLast()
+            }
+            lines.append(String(decoding: lineData, as: UTF8.self))
+            buffer.removeSubrange(...newline)
+        }
+        return lines
+    }
+}
+
 @Observable
 final class ServerManager {
     var status: ServerStatus = .stopped
@@ -22,8 +54,9 @@ final class ServerManager {
     private var restartTask: Task<Void, Never>?
     private var readinessProbeTimer: Timer?
     private var readinessConnection: NWConnection?
-    private var readinessAttempts = 0
     private var isStopping = false
+    private let pipeQueue = DispatchQueue(label: "com.dwarfstarlauncher.server-pipes")
+
 
     /// Maximum number of log lines retained in memory. Prevents an unbounded
     /// `logLines` array from leaking memory on long-running servers.
@@ -77,6 +110,41 @@ final class ServerManager {
         }
     }
 
+    /// Persists the fields owned by Settings without replacing fields owned by
+    /// other services (for example, ProjectImportManager's importPath) or
+    /// unknown keys written by a newer app version.
+    func persistSettings(_ settings: ServerConfig) throws {
+        try configStore.updateJSONObject { object in
+            object["modelPath"] = settings.modelPath
+            if let visionEncoderPath = settings.visionEncoderPath {
+                object["visionEncoderPath"] = visionEncoderPath
+            } else {
+                object.removeValue(forKey: "visionEncoderPath")
+            }
+            object["enableVision"] = settings.enableVision
+            if let hfToken = settings.hfToken {
+                object["hfToken"] = hfToken
+            } else {
+                object.removeValue(forKey: "hfToken")
+            }
+            object["mtpModelPath"] = settings.mtpModelPath
+            object["enableMtp"] = settings.enableMtp
+            object["useEmbeddedMtp"] = settings.useEmbeddedMtp
+            object["contextSize"] = settings.contextSize
+            object["power"] = settings.power
+            object["host"] = settings.host
+            object["port"] = settings.port
+            object["kvSpace"] = settings.kvSpace
+            object["ssdStreaming"] = settings.ssdStreaming
+            if let kvDiskPath = settings.kvDiskPath {
+                object["kvDiskPath"] = kvDiskPath
+            } else {
+                object.removeValue(forKey: "kvDiskPath")
+            }
+        }
+        config = settings
+    }
+
     func spawn(config: ServerConfig) {
         guard process == nil else { return }
         restartTask?.cancel()
@@ -89,9 +157,26 @@ final class ServerManager {
         }
 
         var launchConfig = config
+        let modelPath = (launchConfig.modelPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString)
+            .expandingTildeInPath
+        guard !modelPath.isEmpty, FileManager.default.isReadableFile(atPath: modelPath) else {
+            reportLaunchError("No model selected or model file is unreadable at \(modelPath.isEmpty ? "(empty path)" : modelPath).")
+            return
+        }
+        launchConfig.modelPath = modelPath
+
+        if launchConfig.ssdStreaming {
+            let kvPath = launchConfig.kvDiskPath.map { rawPath in
+                let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (trimmed as NSString).expandingTildeInPath
+            }
+            launchConfig.kvDiskPath = kvPath?.isEmpty == false ? kvPath : nil
+        }
+
         if launchConfig.enableMtp && !launchConfig.useEmbeddedMtp {
-            let mtpPath = (launchConfig.mtpModelPath as NSString).expandingTildeInPath
-            if !FileManager.default.fileExists(atPath: mtpPath) {
+            let mtpPath = (launchConfig.mtpModelPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString)
+                .expandingTildeInPath
+            if !FileManager.default.isReadableFile(atPath: mtpPath) {
                 let warning = "Warning: MTP model not found at \(mtpPath); starting without MTP."
                 appendLogLine(LogLine(timestamp: Date(), text: warning, level: .warning))
                 launchConfig.enableMtp = false
@@ -134,12 +219,12 @@ final class ServerManager {
             launchConfig.visionEncoderPath = nil
         }
 
-        self.config = config
-        statusMonitor.maxContext = config.contextSize
+        self.config = launchConfig
+        statusMonitor.reset()
+        statusMonitor.maxContext = launchConfig.contextSize
         statusMonitor.startTimer()
         status = .starting
         isStopping = false
-        readinessAttempts = 0
 
         let proc = Process()
         proc.executableURL = executableURL
@@ -168,7 +253,7 @@ final class ServerManager {
         do {
             try proc.run()
             process = proc
-            startReadinessProbe(for: config)
+            startReadinessProbe(for: launchConfig)
         } catch {
             clearProcessIO()
             statusMonitor.stopTimer()
@@ -252,13 +337,13 @@ final class ServerManager {
             self.stop(cancelRestart: false)
             // Poll only the main-actor-owned process reference. This handles a
             // slow graceful shutdown without racing a new spawn against it.
-            for _ in 0..<100 {
+            defer { self.restartTask = nil }
+            for _ in 0..<160 {
                 try? await Task.sleep(for: .milliseconds(50))
                 guard !Task.isCancelled else { return }
                 if self.process == nil {
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled else { return }
-                    self.restartTask = nil
                     self.spawn(config: currentConfig)
                     return
                 }
@@ -298,13 +383,30 @@ final class ServerManager {
     }
 
     private func installReadabilityHandler(on handle: FileHandle?) {
+        let accumulator = ServerLogLineAccumulator()
         handle?.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            let lines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
-            DispatchQueue.main.async {
-                for line in lines {
-                    self?.processLogLine(line)
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                self?.pipeQueue.async {
+                    let lines = accumulator.finish()
+                    guard !lines.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        for line in lines {
+                            self?.processLogLine(line)
+                        }
+                    }
+                }
+                return
+            }
+
+            self?.pipeQueue.async {
+                let lines = accumulator.append(data)
+                guard !lines.isEmpty else { return }
+                DispatchQueue.main.async {
+                    for line in lines {
+                        self?.processLogLine(line)
+                    }
                 }
             }
         }
@@ -328,6 +430,7 @@ final class ServerManager {
         stopTimeoutTask?.cancel()
         stopTimeoutTask = nil
         stopReadinessProbe()
+        statusMonitor.stopTimer()
         clearProcessIO()
         process = nil
 
@@ -359,15 +462,12 @@ final class ServerManager {
     private func startReadinessProbe(for config: ServerConfig) {
         stopReadinessProbe()
         let host = config.host == "0.0.0.0" || config.host == "::" ? "127.0.0.1" : config.host
-        guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: config.port)) else { return }
+        guard !config.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (1...65535).contains(config.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(config.port)) else { return }
 
-        readinessProbeTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, self.status == .starting, self.process != nil else { return }
-            self.readinessAttempts += 1
-            if self.readinessAttempts > 40 {
-                self.stopReadinessProbe()
-                return
-            }
             guard self.readinessConnection == nil else { return }
 
             let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
@@ -387,11 +487,25 @@ final class ServerManager {
                             self.readinessConnection = nil
                         }
                     }
+                } else if case .waiting = state {
+                    connection?.cancel()
+                    DispatchQueue.main.async {
+                        if self.readinessConnection === connection {
+                            self.readinessConnection = nil
+                        }
+                    }
+                } else if state == .cancelled {
+                    DispatchQueue.main.async {
+                        if self.readinessConnection === connection {
+                            self.readinessConnection = nil
+                        }
+                    }
                 }
             }
             connection.start(queue: .main)
         }
-        RunLoop.main.add(readinessProbeTimer!, forMode: .default)
+        readinessProbeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func stopReadinessProbe() {
@@ -399,7 +513,6 @@ final class ServerManager {
         readinessProbeTimer = nil
         readinessConnection?.cancel()
         readinessConnection = nil
-        readinessAttempts = 0
     }
 
     // MARK: - Log classification

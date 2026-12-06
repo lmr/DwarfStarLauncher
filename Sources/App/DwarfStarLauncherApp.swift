@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import os
 import HuggingFaceDownloader
 
 // MARK: - Environment Injection
@@ -83,13 +82,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static let sharedProjectImportManager = ProjectImportManager(configStore: sharedConfigStore)
     static let sharedAppErrorManager = AppErrorManager()
 
-    var serverManager: ServerManager { Self.sharedServerManager }
-    var statusMonitor: StatusMonitor { Self.sharedStatusMonitor }
-    var modelManager: ModelManager { Self.sharedModelManager }
-    var modelDownloader: ModelDownloader { Self.sharedModelDownloader }
-    var projectImportManager: ProjectImportManager { Self.sharedProjectImportManager }
-    var appErrorManager: AppErrorManager { Self.sharedAppErrorManager }
-
     override init() {
         super.init()
         Self.sharedServerManager.onError = { message in
@@ -102,7 +94,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Managers are initialized as static properties above.
+        // Populate the tray menu before the first render, including selections
+        // restored from the persisted server configuration.
+        Self.sharedModelManager.refresh()
+        let config = Self.sharedServerManager.config
+        Self.sharedModelManager.selectModel(byPath: config.modelPath)
+        Self.sharedModelManager.selectMtpModel(byPath: config.mtpModelPath)
+        if let visionPath = config.visionEncoderPath {
+            Self.sharedModelManager.selectVisionModel(byPath: visionPath)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -117,14 +117,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configureDownloadCallbacks() {
-        modelDownloader.onDownloadComplete = { [weak self] target in
+        Self.sharedModelDownloader.onDownloadComplete = { [weak self] target in
             guard let self else { return }
             DispatchQueue.main.async {
                 self.handleDownloadCompletion(of: target)
             }
         }
 
-        modelDownloader.onDownloadError = { [weak self] message in
+        Self.sharedModelDownloader.onDownloadError = { [weak self] message in
             guard let self else { return }
             DispatchQueue.main.async {
                 self.handleDownloadError(message)

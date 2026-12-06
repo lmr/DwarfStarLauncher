@@ -13,15 +13,18 @@ enum PathResolver {
     // MARK: - Roots
 
     static var dataRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ds4-launcher")
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ds4-launcher", isDirectory: true)
     }
 
     static var configRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ds4-launcher")
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("ds4-launcher", isDirectory: true)
     }
 
     static var binDir: URL {
-        dataRoot.appendingPathComponent("bin")
+        dataRoot.appendingPathComponent("bin", isDirectory: true)
     }
 
     /// The parent directory containing the main, MTP, and vision model
@@ -32,19 +35,14 @@ enum PathResolver {
         if custom.isEmpty {
             return defaultModelsDirectory
         }
-        let url = URL(fileURLWithPath: custom, isDirectory: true)
-        // Ensure the directory exists so FileManager checks in ModelManager / downloads succeed.
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-        return url
+        return URL(fileURLWithPath: custom, isDirectory: true)
     }
 
     /// Dedicated storage locations keep main models, MTP models, and vision
     /// encoders separate while sharing one user-configurable parent
     /// directory.
     static func modelsDirectory(for kind: ModelStorageKind) -> URL {
-        let url = modelsDir.appendingPathComponent(kind.rawValue, isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
-        return url
+        return modelsDir.appendingPathComponent(kind.rawValue, isDirectory: true)
     }
 
     static var mainModelsDir: URL { modelsDirectory(for: .main) }
@@ -57,23 +55,25 @@ enum PathResolver {
     }
 
     private static var defaultModelsDirectory: URL {
-        dataRoot.appendingPathComponent("models")
+        dataRoot.appendingPathComponent("models", isDirectory: true)
     }
 
     /// Persist a user-chosen models directory. Pass nil to clear and reset to default.
     static func setCustomModelsDirectory(_ url: URL?) {
         defaults.set(url?.path ?? "", forKey: "customModelsDirectory")
+        ensureDirectoriesExist()
     }
 
     /// Reset back to the built-in `~/.ds4-launcher/models` location.
     static func resetModelsDirectory() {
         defaults.removeObject(forKey: "customModelsDirectory")
+        ensureDirectoriesExist()
     }
 
     // MARK: - Other paths (unchanged)
 
     static var metalDir: URL {
-        dataRoot.appendingPathComponent("metal")
+        dataRoot.appendingPathComponent("metal", isDirectory: true)
     }
 
     static var configFile: URL {
@@ -90,5 +90,20 @@ enum PathResolver {
 
     static func partFileURL(for filename: String, in kind: ModelStorageKind = .main) -> URL {
         modelsDirectory(for: kind).appendingPathComponent("\(filename).part")
+    }
+
+    /// Creates app directories explicitly; path reads remain side-effect free.
+    static func ensureDirectoriesExist() {
+        let directories = [
+            dataRoot, binDir, modelsDir, mainModelsDir, mtpModelsDir,
+            visionModelsDir, metalDir, configRoot
+        ]
+        for directory in directories {
+            try? FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: nil
+            )
+        }
     }
 }

@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ModelPickerView: View {
     @Environment(ModelManager.self) private var modelManager
-    @Environment(ServerManager.self) private var serverManager
     @Binding var path: String
 
     var body: some View {
@@ -23,7 +22,6 @@ struct ModelPickerView: View {
                     .contentShape(Rectangle())
                     .onTapGesture {
                         modelManager.selectModel(model)
-                        serverManager.config.modelPath = model.path
                         path = model.path
                     }
                     .listRowBackground(model.isSelected ? Color.accentColor.opacity(0.2) : nil)
